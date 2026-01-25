@@ -32,7 +32,7 @@ function fab_sanity_check() {
     console.warn("Bad debugging session! To fix this:");
     console.warn("1. Open about:blank on the phone.");
     console.warn("2. Close the current debugger.");
-    console.warn("2. Visit about:debugging, inspect the Main Process again.");
+    console.warn("3. Visit about:debugging, inspect the Main Process again.");
   }
   let result = system_exec("exit 123");
   if (result !== 123) {
