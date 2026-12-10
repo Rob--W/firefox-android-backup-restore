@@ -42,6 +42,8 @@ function fab_sanity_check() {
   return true;
 }
 
+var FAB_DIRS = "shared_prefs files databases cache nimbus_data no_backup glean_data";
+
 function fab_backup_create() {
   const APP_HOME = android_path_private_appdata();
   const SHELL_CODE = String.raw`
@@ -51,15 +53,79 @@ echo "The listener should have been set up with:"
 echo '$ adb reverse tcp:12101 tcp:12101'
 echo '$ nc -l -s 127.0.0.1 -p 12101 > firefox-android-backup.tar.gz'
 
+command -v nc >/dev/null 2>&1 || {
+  echo "ERROR: this device has no 'nc' (Android < 8 toybox has no netcat)."
+  echo "Use fab_backup_create_to_file() instead and 'adb pull' the result."
+  exit 127
+}
+
 set -x
 tar cz -C '${APP_HOME}' \
-  shared_prefs files databases cache nimbus_data no_backup glean_data \
+  ${FAB_DIRS} \
   | nc 127.0.0.1 ${FAB_PORT}
 
 echo "DONE: fab_backup_create() finished."
 `;
   system_exec_check_output(SHELL_CODE);
   console.log("Backup successfully created and transferred!");
+}
+
+/**
+ * Alternative to fab_backup_create() for devices without `nc` (Android < 8):
+ * writes the archive to the public app directory so that it can be retrieved
+ * with `adb pull`. Requires enough free space on /sdcard.
+ *
+ *   fab_backup_create_to_file();
+ *   $ adb pull /sdcard/Android/data/org.mozilla.firefox/firefox-android-backup.tar.gz
+ */
+function fab_backup_create_to_file(dirs = FAB_DIRS) {
+  const APP_HOME = android_path_private_appdata();
+  const SHARED_HOME = android_path_public_appdata();
+  const SHELL_CODE = String.raw`
+set -e
+mkdir -p '${SHARED_HOME}'
+set -x
+tar cz -C '${APP_HOME}' -f '${SHARED_HOME}/firefox-android-backup.tar.gz' \
+  ${dirs}
+ls -l '${SHARED_HOME}/firefox-android-backup.tar.gz'
+
+echo "DONE: fab_backup_create_to_file() finished."
+`;
+  system_exec_check_output(SHELL_CODE);
+  console.log(
+    "Backup written to " + SHARED_HOME + "/firefox-android-backup.tar.gz\n" +
+    "Retrieve it with:\n" +
+    "$ adb pull " + SHARED_HOME + "/firefox-android-backup.tar.gz"
+  );
+}
+
+/**
+ * Exports only bookmarks & history (places.sqlite and its WAL/SHM) plus the
+ * other small profile databases, to the public app directory.
+ *
+ *   fab_export_places();
+ *   $ adb pull /sdcard/Android/data/org.mozilla.firefox/firefox-android-places.tar.gz
+ */
+function fab_export_places() {
+  const APP_HOME = android_path_private_appdata();
+  const SHARED_HOME = android_path_public_appdata();
+  const SHELL_CODE = String.raw`
+set -e
+mkdir -p '${SHARED_HOME}'
+cd '${APP_HOME}/files'
+set -x
+tar cz -C '${APP_HOME}/files' -f '${SHARED_HOME}/firefox-android-places.tar.gz' \
+  places.sqlite places.sqlite-wal places.sqlite-shm \
+  tabs.sqlite tabs.sqlite-wal tabs.sqlite-shm
+ls -l '${SHARED_HOME}/firefox-android-places.tar.gz'
+
+echo "DONE: fab_export_places() finished."
+`;
+  system_exec_check_output(SHELL_CODE);
+  console.log(
+    "Retrieve it with:\n" +
+    "$ adb pull " + SHARED_HOME + "/firefox-android-places.tar.gz"
+  );
 }
 
 function fab_backup_restore() {
@@ -141,14 +207,18 @@ function system_exec(command, _internal_caller) {
   const { ctypes } = ChromeUtils.importESModule(
     "resource://gre/modules/ctypes.sys.mjs"
   );
+  const SH = android_path_shell();
   const libc = ctypes.open("libc.so");
   const fork = libc.declare(
     "fork",
     ctypes.default_abi,
     ctypes.int // pid (parent), 0 (child), or -1 (error)
   );
+  // Use _exit() instead of exit() in the forked child: exit() would run the
+  // atexit handlers inherited from the (multi-threaded) Firefox process, which
+  // is not async-signal-safe after fork() and can deadlock or corrupt state.
   const exit = libc.declare(
-    "exit",
+    "_exit",
     ctypes.default_abi,
     ctypes.void_t, // [[noreturn]]
     ctypes.int // exit code
@@ -181,13 +251,18 @@ function system_exec(command, _internal_caller) {
       }
     }
     if (rv === 0) {
-      rv = execv("/bin/sh", "sh", "-c", command, ctypes.char.ptr(0));
-      // execv only returns if an error has occurred.
-      console.error("execv failed: " + rv + ", errno=" + ctypes.errno);
+      rv = execv(SH, "sh", "-c", command, ctypes.char.ptr(0));
+      // execv only returns if an error has occurred. Read errno immediately:
+      // any other call (e.g. console.error) clobbers it. This is why a failing
+      // exec used to be reported as exit code 11 (EAGAIN) instead of 2 (ENOENT).
+      const exec_errno = ctypes.errno;
       if (!skip_fork) {
-        rv = exit(ctypes.errno);
-        throw new Error("exit() unexpectedly returned!!!");
+        // Do not touch JS/console here: we are in a forked child of a
+        // multi-threaded process, only async-signal-safe work is allowed.
+        rv = exit(exec_errno);
+        throw new Error("_exit() unexpectedly returned!!!");
       }
+      console.error("execv failed: " + rv + ", errno=" + exec_errno);
     } else {
       const status = ctypes.int();
       rv = waitpid(rv, status.address(), 0);
@@ -230,6 +305,21 @@ ${command}`;
 // See system_exec for documentation.
 function system_exec_nofork(command) {
   return system_exec(command, system_exec_nofork);
+}
+
+// Returns the absolute path of the shell interpreter on the device.
+// Android only has /bin (symlink to /system/bin) since Android 11 (API 30);
+// on older releases (e.g. Android 7) /bin does not exist at all and
+// execl("/bin/sh", ...) fails with ENOENT.
+function android_path_shell() {
+  for (const path of ["/system/bin/sh", "/bin/sh"]) {
+    const file = Cc["@mozilla.org/file/local;1"].createInstance(Ci.nsIFile);
+    file.initWithPath(path);
+    if (file.exists()) {
+      return path;
+    }
+  }
+  throw new Error("No shell interpreter found (tried /system/bin/sh, /bin/sh)");
 }
 
 function android_path_private_appdata() {
